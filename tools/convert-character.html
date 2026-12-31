@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<!-- Junta o boneco e as animações do Mixamo num GLB só. Não abra direto: rode tools/convert-character.py -->
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {FBXLoader} from 'three/addons/loaders/FBXLoader.js';
+import {mergeVertices} from 'three/addons/utils/BufferGeometryUtils.js';
+import {GLTFExporter} from 'three/addons/exporters/GLTFExporter.js';
+
+const SHIRT_MESH='Ch01_Shirt',SHIRT_BLACK=0x17181a,MAX_TEXTURE=1024,LASH_TEXTURE=512;
+const CM_PER_M=100,CONTACT_HEIGHT=4,FLOOR_MARGIN=3,SAMPLES=120;
+const post=(path,body)=>fetch(path,{method:'POST',body});
+
+async function convert(){
+  const manager=new THREE.LoadingManager(),texturesReady=new Promise(resolve=>manager.onLoad=resolve);
+  const model=await new FBXLoader(manager).loadAsync('character.fbx');
+  await texturesReady;
+
+  // ---- materiais e malha
+  const materials=new Map(),toStandard=old=>{
+    if(!materials.has(old)){
+      const material=new THREE.MeshStandardMaterial({name:old.name,color:old.color,map:old.map,normalMap:old.normalMap,roughness:.8,metalness:0,side:old.side});
+      if(old.transparent){material.alphaTest=.4;material.side=THREE.DoubleSide;}
+      if(material.map){material.map.colorSpace=THREE.SRGBColorSpace;if(!old.transparent)material.map.userData.mimeType='image/jpeg';}
+      if(material.normalMap)material.normalMap.userData.mimeType='image/jpeg';
+      materials.set(old,material);
+    }
+    return materials.get(old);
+  };
+  const shrink=texture=>{const canvas=document.createElement('canvas');canvas.width=canvas.height=LASH_TEXTURE;
+    canvas.getContext('2d').drawImage(texture.image,0,0,LASH_TEXTURE,LASH_TEXTURE);texture.image=canvas;};
+  model.traverse(o=>{
+    if(!o.isMesh)return;
+    o.material=Array.isArray(o.material)?o.material.map(toStandard):toStandard(o.material);
+    o.geometry=mergeVertices(o.geometry); // o FBX repete cada ponto em cada triângulo
+    if(o.name===SHIRT_MESH){o.material=o.material.clone();o.material.name='shirt';o.material.map=null;o.material.color.set(SHIRT_BLACK);o.material.roughness=.92;}
+    if(o.material.alphaTest)[o.material.map,o.material.normalMap].filter(Boolean).forEach(shrink);
+  });
+
+  // ---- ossos
+  const bone=suffix=>{let found;model.traverse(o=>{if(!found&&o.isBone&&o.name.endsWith(suffix))found=o;});return found;};
+  const hipsBone=bone('Hips'),headBone=bone('Head'),feet=[bone('LeftToeBase'),bone('RightToeBase')],prefix=hipsBone.name.slice(0,-'Hips'.length);
+  const mixer=new THREE.AnimationMixer(model),position=new THREE.Vector3();
+  const rest=[];model.traverse(o=>rest.push([o,o.position.clone(),o.quaternion.clone(),o.scale.clone()]));
+  const worldY=o=>o.getWorldPosition(position).y,lowestFoot=()=>Math.min(...feet.map(worldY));
+
+  // carrega um clipe, ajusta o nome dos ossos ao do boneco e deixa só as rotações e a posição do quadril
+  async function load(file,name){
+    const clip=(await new FBXLoader().loadAsync(file)).animations[0];clip.name=name;
+    for(const track of clip.tracks){const[node,property]=track.name.split('.');track.name=prefix+node.replace(/^mixamorig[0-9]*/,'')+'.'+property;}
+    clip.tracks=clip.tracks.filter(t=>t.name.endsWith('.quaternion')||t.name.endsWith('Hips.position'));
+    return clip;
+  }
+  const hipsTrack=clip=>clip.tracks.find(t=>t.name.endsWith('Hips.position'));
+  // quem desloca o boneco é o jogo: o quadril não sai do lugar na horizontal
+  function keepInPlace(clip){const values=hipsTrack(clip).values;for(let i=0;i<values.length;i+=3){values[i]=values[0];values[i+2]=values[2];}}
+  // toca o clipe e chama "read" em "count" instantes igualmente espaçados
+  function sample(clip,count,read){
+    mixer.stopAllAction();mixer.clipAction(clip).play();
+    return Array.from({length:count},(_,i)=>{mixer.setTime(i/count*clip.duration);model.updateMatrixWorld(true);return read();});
+  }
+  const average=list=>list.reduce((a,b)=>a+b,0)/list.length;
+
+  const clips=[],data=model.userData;
+
+  // ---- parado, andar e correr
+  for(const[name,file]of[['idle','idle.fbx'],['walk','walking.fbx'],['run','running.fbx']]){
+    const clip=await load(file,name);keepInPlace(clip);clip.optimize();clips.push(clip);
+    if(name==='idle')continue;
+    // velocidade natural: quanto o pé apoiado recua por segundo; fase: quando o pé esquerdo está mais à frente
+    const step=clip.duration/SAMPLES,frames=sample(clip,SAMPLES,()=>({feet:feet.map(f=>f.getWorldPosition(new THREE.Vector3())),hips:hipsBone.getWorldPosition(new THREE.Vector3())}));
+    const floor=Math.min(...frames.flatMap(f=>f.feet.map(p=>p.y))),speeds=[];let front=-Infinity;
+    frames.forEach((frame,i)=>{
+      const next=frames[(i+1)%SAMPLES],k=frame.feet[0].y<frame.feet[1].y?0:1;
+      if(frame.feet[k].y<floor+CONTACT_HEIGHT&&frame.feet[k].z>next.feet[k].z)speeds.push((frame.feet[k].z-next.feet[k].z)/step);
+      const ahead=frame.feet[0].z-frame.hips.z;if(ahead>front){front=ahead;data[name+'Phase']=i/SAMPLES;}
+    });
+    speeds.sort((a,b)=>a-b);data[name+'Speed']=speeds[speeds.length/2|0]/CM_PER_M;
+  }
+
+  // ---- pulo: marca quando agacha, sai do chão e pousa
+  {
+    const RATE=60,clip=await load('jump.fbx','jump');keepInPlace(clip);
+    const frames=sample(clip,Math.floor(clip.duration*RATE),()=>({foot:lowestFoot(),hips:worldY(hipsBone)}));
+    const floor=frames[0].foot,takeoff=frames.findIndex(f=>f.foot>floor+FLOOR_MARGIN),land=frames.findIndex((f,i)=>i>takeoff+5&&f.foot<=floor+FLOOR_MARGIN);
+    const before=frames.slice(0,takeoff).map(f=>f.hips),crouch=before.indexOf(Math.min(...before));
+    // no ar quem sobe e desce é o jogo: o quadril vai em linha reta da saída ao pouso
+    const hips=hipsTrack(clip),curve=hips.createInterpolant(),height=t=>curve.evaluate(t)[1],start=takeoff/RATE,end=land/RATE,y0=height(start),y1=height(end);
+    hips.times.forEach((t,i)=>{if(t>start&&t<end)hips.values[i*3+1]=y0+(y1-y0)*(t-start)/(end-start);});
+    Object.assign(data,{jumpCrouch:crouch/RATE,jumpTakeoff:start,jumpLand:end});clips.push(clip);
+  }
+
+  // ---- porta: só o tronco e um braço, no trecho em que alcança e empurra; a mão esquerda é o espelho da direita
+  {
+    const FPS=30,FROM=2.2,TO=3.4,full=await load('door.fbx','door');
+    const cut=THREE.AnimationUtils.subclip(full,'door',Math.round(FROM*FPS),Math.round(TO*FPS),FPS);
+    const arm=(name,mirrored)=>{
+      const tracks=[];
+      for(const track of cut.tracks){
+        const[node,property]=track.name.split('.'),short=node.slice(prefix.length);
+        if(property!=='quaternion'||!(/^Spine/.test(short)||/^Right(Shoulder|Arm|ForeArm|Hand)/.test(short)))continue;
+        const values=Float32Array.from(track.values);
+        if(mirrored)for(let i=0;i<values.length;i+=4){values[i+1]*=-1;values[i+2]*=-1;}
+        tracks.push(new THREE.QuaternionKeyframeTrack(prefix+(mirrored?short.replace('Right','Left'):short)+'.quaternion',Array.from(track.times),Array.from(values)));
+      }
+      const clip=new THREE.AnimationClip(name,-1,tracks);clip.optimize();clips.push(clip);
+    };
+    arm('doorR',false);arm('doorL',true);
+  }
+
+  // ---- água: guarda a altura média do quadril, para o jogo pôr o boneco na profundidade certa
+  for(const name of['tread','swim']){
+    const clip=await load(name+'.fbx',name);keepInPlace(clip);
+    data[name+'Hips']=average(sample(clip,60,()=>worldY(hipsBone)))/CM_PER_M;clips.push(clip);
+  }
+
+  // ---- subir escada: tira a rampa do quadril, porque quem sobe é o jogo
+  {
+    const clip=await load('up.fbx','up'),hips=hipsTrack(clip),rise=hips.values.at(-2)-hips.values[1],end=hips.times.at(-1);
+    keepInPlace(clip);hips.times.forEach((t,i)=>{hips.values[i*3+1]-=rise*t/end;});
+    data.upFloor=average(sample(clip,60,lowestFoot))/CM_PER_M;clips.push(clip);
+  }
+
+  // ---- sentar: o quadril fica no lugar (quem leva o boneco até o assento é o jogo); guarda a altura dele sentado
+  for(const name of['sitDown','sit','standUp']){
+    const clip=await load(name+'.fbx',name);keepInPlace(clip);clips.push(clip);
+    if(name==='sit')data.sitHips=average(sample(clip,60,()=>worldY(hipsBone)))/CM_PER_M;
+  }
+
+  // volta o esqueleto ao repouso antes de gravar
+  mixer.stopAllAction();mixer.uncacheRoot(model);
+  for(const[o,p,q,s]of rest){o.position.copy(p);o.quaternion.copy(q);o.scale.copy(s);}
+  model.updateMatrixWorld(true);
+  return new GLTFExporter().parseAsync(model,{binary:true,maxTextureSize:MAX_TEXTURE,animations:clips});
+}
+
+try{await post('/glb',await convert());}
+catch(e){await post('/error',String(e.stack||e));}
+</script>
